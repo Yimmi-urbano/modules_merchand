@@ -33,6 +33,40 @@ exports.getModules = async (req, res) => {
   }
 };
 
+// 📌 Biblioteca: todo lo disponible, marcando lo que la tienda ya tiene
+exports.getLibrary = async (req, res) => {
+  try {
+    const domain = req.header("Domain");
+    const [catalog, installed] = await Promise.all([
+      CentralModule.find({}),
+      domain ? Module.find({ domain }) : [],
+    ]);
+    const owned = new Set(installed.map(mod => mod.nameId));
+
+    res.json(catalog.map(mod => ({
+      nameId: mod.nameId,
+      title_module: mod.title_module,
+      description: mod.description,
+      logo: mod.logo,
+      type_module: mod.type_module,
+      version: mod.version,
+      access: CentralModule.accessOf(mod),
+      installed: owned.has(mod.nameId),
+    })));
+  } catch (error) {
+    console.error("Biblioteca de módulos:", error.message);
+    res.status(500).json({ message: "Error al obtener la biblioteca." });
+  }
+};
+
+// El dueño solo puede poner o quitar módulos gratuitos.
+const ownerMayNotChange = async (req, nameId) => {
+  if (req.isPlatform) return false;
+  const central = await CentralModule.findOne({ nameId });
+  return CentralModule.accessOf(central) !== "free";
+};
+const PAID = "Error: Este módulo lo activa la plataforma según tu plan.";
+
 // 📌 Crear un módulo
 exports.createModule = async (req, res) => {
   try {
@@ -41,6 +75,9 @@ exports.createModule = async (req, res) => {
     if (!version || !nameId ) {
       return res.status(400).json({ message: "Error: Todos los campos son obligatorios." });
     }
+
+    if (typeof nameId !== "string") return res.status(400).json({ message: "Error: Datos no válidos." });
+    if (await ownerMayNotChange(req, nameId)) return res.status(403).json({ message: PAID });
 
     // Verificar si ya existe en ese dominio
     const existingModule = await Module.findOne({ domain: req.domain, nameId });
@@ -66,6 +103,14 @@ exports.updateModule = async (req, res) => {
       return res.status(400).json({ message: "Error: Todos los campos son obligatorios." });
     }
 
+    if (typeof nameId !== "string") return res.status(400).json({ message: "Error: Datos no válidos." });
+    const current = await Module.findOne({ _id: req.params.id, domain: req.domain });
+    if (!current) return res.status(404).json({ message: "Error: Módulo no encontrado o no pertenece al dominio." });
+    // Cambiar de módulo cuenta como quitar uno e instalar otro.
+    if (await ownerMayNotChange(req, nameId) || (current.nameId !== nameId && await ownerMayNotChange(req, current.nameId))) {
+      return res.status(403).json({ message: PAID });
+    }
+
     // Verificar si el nameId ya está en otro módulo del mismo dominio
     const existingModule = await Module.findOne({ domain: req.domain, nameId, _id: { $ne: req.params.id } });
     if (existingModule) {
@@ -89,6 +134,9 @@ exports.updateModule = async (req, res) => {
 // 📌 Eliminar un módulo
 exports.deleteModule = async (req, res) => {
   try {
+    const current = await Module.findOne({ _id: req.params.id, domain: req.domain });
+    if (current && await ownerMayNotChange(req, current.nameId)) return res.status(403).json({ message: PAID });
+
     const deletedModule = await Module.findOneAndDelete({ _id: req.params.id, domain: req.domain });
 
     if (!deletedModule) return res.status(404).json({ message: "Error: Módulo no encontrado o no pertenece al dominio." });
